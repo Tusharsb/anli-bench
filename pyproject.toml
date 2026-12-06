@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "anli-bench"
+version = "0.1.0"
+description = "Benchmark LLMs on Adversarial NLI (ANLI, Nie et al., ACL 2020), with an open leaderboard"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["nli", "anli", "benchmark", "evaluation", "claude", "llm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["anthropic>=2.17,<3"]
+
+# Backends registered by third-party packages are discovered through this group:
+# [project.entry-points."anli_bench.backends"]  name = "package.module:BackendClass"
+
+[project.optional-dependencies]
+openai = ["openai>=1.50"]
+dev = ["pytest>=8", "ruff>=0.6", "openai>=1.50"]
+
+[project.scripts]
+anli-bench = "anli_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anli_bench"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

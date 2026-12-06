@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it, and cite the ANLI dataset paper."
+title: "anli-bench: an open benchmark of large language models on Adversarial NLI"
+type: software
+version: 0.1.0
+license: MIT
+authors:
+  - name: "The anli-bench contributors"
+references:
+  - type: conference-paper
+    title: "Adversarial NLI: A New Benchmark for Natural Language Understanding"
+    authors:
+      - family-names: Nie
+        given-names: Yixin
+      - family-names: Williams
+        given-names: Adina
+      - family-names: Dinan
+        given-names: Emily
+      - family-names: Bansal
+        given-names: Mohit
+      - family-names: Weston
+        given-names: Jason
+      - family-names: Kiela
+        given-names: Douwe
+    year: 2020
+    conference:
+      name: "Annual Meeting of the Association for Computational Linguistics (ACL)"
+    start: 4885
+    end: 4901
