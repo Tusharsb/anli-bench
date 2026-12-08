@@ -74,3 +74,23 @@ def test_record_cost():
     assert record_cost("claude-fable-5-2", usage) == pytest.approx(48.0)
     assert record_cost("claude-fable-5-2", usage, batch=True) == pytest.approx(24.0)
     assert record_cost("unknown", usage) is None
+
+
+def test_timing_fits_output_speed():
+    from anli_bench.metrics import timing
+
+    # 100 tokens/s after 0.5 s fixed time, for 200..2,000 output tokens.
+    recs = [
+        {"usage": {"output_tokens": t}, "latency_s": 0.5 + t / 100} for t in range(200, 2001, 200)
+    ]
+    recs.append({"usage": {"output_tokens": 50}, "latency_s": None})  # batch: no time
+    t = timing(recs)
+    assert t["n"] == 10 and t["max_s"] == pytest.approx(20.5)
+    assert t["output_tokens_per_s"] == pytest.approx(100)
+    assert t["fixed_s"] == pytest.approx(0.5)
+    assert t["think_p90_s"] == pytest.approx(18.0)  # 9th of 10: 1,800 tokens
+    assert t["p90_s"] == pytest.approx(18.5)
+    assert timing([{"usage": {"output_tokens": 5}, "latency_s": None}]) is None
+    # Identical token counts cannot be fitted; percentiles are still reported.
+    same = timing([{"usage": {"output_tokens": 300}, "latency_s": 2.0}] * 6)
+    assert same["output_tokens_per_s"] is None and same["median_s"] == 2.0

@@ -43,12 +43,105 @@ def mcnemar_exact(b: int, c: int) -> float:
     return min(1.0, 2 * tail)
 
 
+def _quantile(sorted_xs: list[float], q: float) -> float:
+    """Nearest-rank quantile of an already sorted, non-empty list."""
+    return sorted_xs[max(0, math.ceil(q * len(sorted_xs)) - 1)]
+
+
+def timing(ok: list[dict]) -> dict | None:
+    """Time per item, and thinking time: the part of it spent reasoning.
+
+    For a model, each online request takes about ``fixed + output_tokens / speed`` seconds:
+    a fixed part (time to first token and the network) plus generation. A straight-line fit
+    of seconds against output tokens separates the two, and an item's thinking time is
+    estimated as its output tokens divided by the fitted speed (the answer itself is a few
+    tokens). Batch records have no times.
+
+    For a person (``anli-bench human``), thinking time is measured directly: the time from
+    finishing reading to answering (``decide_s``).
+    """
+    human = [r for r in ok if r.get("decide_s") is not None]
+    if human:
+        total = sorted(float(r["latency_s"]) for r in human)
+        think = sorted(float(r["decide_s"]) for r in human)
+        return {
+            "kind": "human",
+            "n": len(human),
+            "median_s": statistics.median(total),
+            "p90_s": _quantile(total, 0.9),
+            "max_s": total[-1],
+            "read_median_s": statistics.median(float(r["read_s"]) for r in human),
+            "fixed_s": None,
+            "output_tokens_per_s": None,
+            "think_median_s": statistics.median(think),
+            "think_p90_s": _quantile(think, 0.9),
+        }
+
+    pts = [
+        (float(r["usage"]["output_tokens"]), float(r["latency_s"]))
+        for r in ok
+        if r.get("latency_s") is not None and (r.get("usage") or {}).get("output_tokens")
+    ]
+    if not pts:
+        return None
+    secs = sorted(t for _, t in pts)
+    out: dict = {
+        "kind": "model",
+        "n": len(pts),
+        "median_s": statistics.median(secs),
+        "p90_s": _quantile(secs, 0.9),
+        "max_s": secs[-1],
+        "fixed_s": None,
+        "output_tokens_per_s": None,
+        "think_median_s": None,
+        "think_p90_s": None,
+    }
+    if len(pts) >= 5:
+        try:
+            slope, intercept = statistics.linear_regression(
+                [x for x, _ in pts], [y for _, y in pts]
+            )
+        except statistics.StatisticsError:  # every request had the same token count
+            return out
+        if slope > 0:
+            think = sorted(x * slope for x, _ in pts)
+            out.update(
+                fixed_s=intercept,
+                output_tokens_per_s=1 / slope,
+                think_median_s=statistics.median(think),
+                think_p90_s=_quantile(think, 0.9),
+            )
+    return out
+
+
+def think_seconds(records: dict[str, dict], t: dict | None) -> dict[str, float]:
+    """Thinking time per uid, measured (people) or estimated from tokens (models)."""
+    if not t:
+        return {}
+    if t["kind"] == "human":
+        return {u: r["decide_s"] for u, r in records.items() if r.get("decide_s") is not None}
+    speed = t.get("output_tokens_per_s")
+    if not speed:
+        return {}
+    return {
+        u: r["usage"]["output_tokens"] / speed
+        for u, r in records.items()
+        if not r.get("error") and (r.get("usage") or {}).get("output_tokens") is not None
+    }
+
+
 def _block(ok: list[dict], errors: list[dict], expected: int | None) -> dict:
     n = len(ok)
     correct = sum(1 for r in ok if r.get("correct"))
     lo, hi = wilson_ci(correct, n)
+    out_tokens = [
+        r["usage"]["output_tokens"]
+        for r in ok
+        if (r.get("usage") or {}).get("output_tokens") is not None
+    ]
     return {
         "n": n,
+        "output_tokens_per_item": statistics.fmean(out_tokens) if out_tokens else None,
         "correct": correct,
         "accuracy": correct / n if n else None,
         "ci95": [lo, hi] if n else None,
@@ -151,5 +244,6 @@ def summarize(records: dict[str, dict] | Iterable[dict], config: dict | None = N
             per_example * full_size if per_example is not None and full_size else None
         ),
         "median_latency_s": statistics.median(latencies) if latencies else None,
+        "timing": timing(ok),
         "complete": all(b["complete"] for b in rounds.values()) and bool(rounds),
     }

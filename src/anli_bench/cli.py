@@ -317,7 +317,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     for d in map(Path, args.run_dirs):
         recs = load_records(d)
         runs.append((d.name, summarize(recs, load_config(d).to_dict()), recs))
-    md = render_comparison(runs)
+    md = render_comparison(runs, think_budget_s=args.think_budget)
     print(md)
     if args.out:
         Path(args.out).write_text(md)
@@ -509,6 +509,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("compare", help="compare runs side by side (paired McNemar test)")
     sp.add_argument("run_dirs", nargs="+")
     sp.add_argument("--out", help="also write the table to this file")
+    sp.add_argument(
+        "--think-budget",
+        type=float,
+        metavar="SECONDS",
+        help="add a column: share of items whose thinking time is within this many seconds",
+    )
     sp.set_defaults(func=cmd_compare)
 
     sp = sub.add_parser("export", help="copy a run into a leaderboard entry under results/")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .data import LABELS
-from .metrics import ROUND_NAMES, mcnemar_exact
+from .metrics import ROUND_NAMES, mcnemar_exact, think_seconds
 
 
 def _pct(x: float | None) -> str:
@@ -23,6 +23,19 @@ def _money(x: float | None) -> str:
     return "unknown" if x is None else f"${x:,.2f}" if x >= 0.1 else f"${x:,.4f}"
 
 
+def _within(records: dict[str, dict], t: dict | None, budget: float | None) -> str:
+    if budget is None:
+        return ""
+    secs = think_seconds(records, t)
+    if not secs:
+        return " – |"
+    return f" {100 * sum(v <= budget for v in secs.values()) / len(secs):.0f}% |"
+
+
+def _secs(t: dict | None, key: str) -> str:
+    return "–" if not t or t.get(key) is None else f"{t[key]:.1f}"
+
+
 def render_summary(summary: dict) -> str:
     cfg = summary.get("config") or {}
     out = [f"# ANLI {summary['split']} results: `{cfg.get('model', '?')}`", ""]
@@ -34,15 +47,18 @@ def render_summary(summary: dict) -> str:
         ]
 
     out += [
-        "| Round | N | Accuracy (%) | 95% CI | Refusals | Unparsed | Truncated | API errors |",
-        "|---|---:|---:|---|---:|---:|---:|---:|",
+        "| Round | N | Accuracy (%) | 95% CI | Refusals | Unparsed | Truncated | API errors "
+        "| Out tok/item |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|",
     ]
     rows = [(ROUND_NAMES[r], b) for r, b in summary["rounds"].items()]
     rows.append(("**ANLI (all)**", summary["overall"]))
     for name, b in rows:
+        tok = b.get("output_tokens_per_item")
         out.append(
             f"| {name} | {_n(b)} | {_pct(b['accuracy'])} | {_ci(b['ci95'])} | {b['refusals']} | "
-            f"{b['unparsed']} | {b['truncated']} | {b['api_errors']} |"
+            f"{b['unparsed']} | {b['truncated']} | {b['api_errors']} | "
+            f"{'–' if tok is None else f'{tok:,.0f}'} |"
         )
     fell_back = summary["overall"]["fell_back"]
     if fell_back:
@@ -85,28 +101,55 @@ def render_summary(summary: dict) -> str:
             out.append(f"| {g} | {b['n']} | {_pct(b['accuracy'])} | {_ci(b['ci95'])} |")
 
     u = summary["usage"]
-    out += [
-        "",
-        "## Tokens and cost",
-        "",
-        f"- Input tokens: {u['input_tokens']:,} (cache write {u['cache_creation_input_tokens']:,}, "
-        f"cache read {u['cache_read_input_tokens']:,})",
-        f"- Output tokens (thinking + answer): {u['output_tokens']:,}"
-        + (
-            f" ({summary['output_tokens_per_example']:,.0f} per item)"
-            if summary["output_tokens_per_example"] is not None
-            else ""
-        ),
-        f"- Estimated cost: {_money(summary['cost_usd'])} "
-        f"({_money(summary['cost_per_example_usd'])} per item, list prices)",
-    ]
-    if not summary["complete"] and summary["projected_full_split_cost_usd"] is not None:
+    if any(u.values()) or summary["cost_usd"] is not None:  # people have no tokens
+        tok = summary["output_tokens_per_example"]
+        out += [
+            "",
+            "## Tokens and cost",
+            "",
+            f"- Input tokens: {u['input_tokens']:,} (cache write "
+            f"{u['cache_creation_input_tokens']:,}, cache read {u['cache_read_input_tokens']:,})",
+            f"- Output tokens (thinking + answer): {u['output_tokens']:,}"
+            + (f" ({tok:,.0f} per item)" if tok is not None else ""),
+            f"- Estimated cost: {_money(summary['cost_usd'])} "
+            f"({_money(summary['cost_per_example_usd'])} per item, list prices)",
+        ]
+        if not summary["complete"] and summary["projected_full_split_cost_usd"] is not None:
+            out.append(
+                f"- Projected cost for the full split at this rate: "
+                f"{_money(summary['projected_full_split_cost_usd'])}"
+            )
+    t = summary.get("timing")
+    if t and t["kind"] == "human":
+        out += [
+            "",
+            "## Time per item",
+            "",
+            f"- Over {t['n']} items: reading median {t['read_median_s']:.1f} s; reasoning "
+            f"(from finishing reading to answering) median {t['think_median_s']:.1f} s, 90th "
+            f"percentile {t['think_p90_s']:.1f} s; total median {t['median_s']:.1f} s, max "
+            f"{t['max_s']:.1f} s.",
+        ]
+    elif t:
+        out += [
+            "",
+            "## Time per request",
+            "",
+            f"- Wall-clock seconds over {t['n']} online requests: median {t['median_s']:.1f}, "
+            f"90th percentile {t['p90_s']:.1f}, max {t['max_s']:.1f}. These include time to "
+            "first token, the network and any rate-limit retries.",
+        ]
+        if t["output_tokens_per_s"] is not None:
+            out += [
+                f"- Fitted output speed: {t['output_tokens_per_s']:,.0f} tokens/s, after "
+                f"{t['fixed_s']:.1f} s fixed time per request.",
+                f"- Thinking time per item (output tokens ÷ speed): median "
+                f"{t['think_median_s']:.1f} s, 90th percentile {t['think_p90_s']:.1f} s.",
+            ]
         out.append(
-            f"- Projected cost for the full split at this rate: "
-            f"{_money(summary['projected_full_split_cost_usd'])}"
+            "- Speed depends on server load, so times vary between runs; token counts are "
+            "the reproducible measure."
         )
-    if summary["median_latency_s"] is not None:
-        out.append(f"- Median latency per request: {summary['median_latency_s']:.1f} s")
 
     out += ["", "## Configuration", "", "| Setting | Value |", "|---|---|"]
     for k in (
@@ -128,16 +171,23 @@ def render_summary(summary: dict) -> str:
     return "\n".join(out)
 
 
-def render_comparison(runs: list[tuple[str, dict, dict[str, dict]]]) -> str:
+def render_comparison(
+    runs: list[tuple[str, dict, dict[str, dict]]], think_budget_s: float | None = None
+) -> str:
     """Compare runs. ``runs`` holds (name, summary, records) tuples.
 
     The p-value is an exact McNemar test on the items both runs scored, against the first
-    run with the same split.
+    run with the same split. Thinking time is measured for people and estimated from
+    output tokens for models (see ``metrics.timing``); with ``think_budget_s`` a column
+    gives the share of items whose thinking time fits the budget.
     """
+    budget_col = f" | Think ≤ {think_budget_s:g} s" if think_budget_s is not None else ""
     out = [
         "| Run | Split | Model | Effort | Shots | A1 | A2 | A3 | ANLI | Out tok/item | $/item "
-        "| Δ vs first | p (McNemar) |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        f"| Think median s | Think p90 s{budget_col} | Δ vs first | p (McNemar) |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        + ("---:|" if think_budget_s is not None else "")
+        + "---:|---:|",
     ]
     first_by_split: dict[str, tuple[dict, dict]] = {}
     for name, s, recs in runs:
@@ -160,12 +210,14 @@ def render_comparison(runs: list[tuple[str, dict, dict[str, dict]]]) -> str:
                 delta = f"{100 * (c - b) / len(shared):+.1f}"
                 p = f"{mcnemar_exact(b, c):.3g}"
         tok = s["output_tokens_per_example"]
+        t = s.get("timing")
         effort = cfg.get("effort") or "default"
         out.append(
             f"| {name} | {s['split']} | {cfg.get('model', '?')} | {effort} | "
             f"{cfg.get('shots', 0)} | {_pct(acc['r1'])} | {_pct(acc['r2'])} | {_pct(acc['r3'])} | "
             f"{_pct(s['overall']['accuracy'])} | {'–' if tok is None else f'{tok:,.0f}'} | "
-            f"{_money(s['cost_per_example_usd'])} | {delta} | {p} |"
+            f"{_money(s['cost_per_example_usd'])} | {_secs(t, 'think_median_s')} | "
+            f"{_secs(t, 'think_p90_s')} |{_within(recs, t, think_budget_s)} {delta} | {p} |"
         )
     out.append("")
     return "\n".join(out)

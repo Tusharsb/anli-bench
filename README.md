@@ -125,7 +125,7 @@ Each run has its own directory under `runs/`, named after its settings:
 | `config.json` | every setting and tool version |
 | `prompts.json` | the exact system prompt sent for each round |
 | `predictions.jsonl` | one record per item: uid, gold label, prediction, stop reason, tokens |
-| `summary.md`, `summary.json` | accuracy per round with 95% confidence intervals, per-class scores, confusion matrix, A3 by genre, tokens and cost |
+| `summary.md`, `summary.json` | accuracy per round with 95% confidence intervals, per-class scores, confusion matrix, A3 by genre, tokens and cost, time per request and thinking time |
 
 Runs are resumable. Rerunning the same command skips items that already have an answer and
 retries items that failed with an API error. A run directory is tied to its settings, so a
