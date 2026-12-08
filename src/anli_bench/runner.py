@@ -34,6 +34,7 @@ from .backends import (
 )
 from .config import RunConfig
 from .data import Example, load_split
+from .estimate import AUTO_BATCH_ABOVE
 from .pricing import record_cost
 from .prompts import build_system_prompt, render_item, select_shots
 from .records import error_record, record_from_completion
@@ -194,6 +195,42 @@ class Progress:
             self.stream.flush()
 
 
+class SpendCap:
+    """Stops an online run once its estimated spend reaches ``limit_usd``.
+
+    Requests already in flight when the cap is reached still complete, so the run can end
+    slightly above the cap (at most ``concurrency`` requests).
+    """
+
+    def __init__(self, limit_usd: float, model: str):
+        self.limit, self.model, self.spent = limit_usd, model, 0.0
+
+    @property
+    def reached(self) -> bool:
+        return self.spent >= self.limit
+
+    def add(self, rec: dict) -> bool:
+        """Count one record's cost; return True once the cap is reached."""
+        if not rec.get("error"):
+            model = rec.get("served_by") or self.model
+            batch = rec.get("mode") == "batch"
+            self.spent += record_cost(model, rec.get("usage"), batch) or 0.0
+        return self.reached
+
+
+def choose_mode(requested: str, backend: Backend, n_todo: int, run_dir: Path) -> str:
+    """Resolve ``--mode auto``: the batch API (half price) for large runs, if available.
+
+    A run with batches still in flight stays in batch mode, so that their items are
+    collected rather than sent a second time.
+    """
+    if requested != "auto":
+        return requested
+    if not backend.supports_batch:
+        return "online"
+    return "batch" if n_todo > AUTO_BATCH_ABOVE or _in_flight(run_dir) else "online"
+
+
 async def run_online(
     examples: Sequence[Example],
     cfg: RunConfig,
@@ -203,6 +240,7 @@ async def run_online(
     *,
     concurrency: int = 8,
     on_record: Callable[[dict], None] | None = None,
+    spend_cap: SpendCap | None = None,
 ) -> dict[str, dict]:
     """Send one request per pending item, ``concurrency`` at a time."""
     todo = pending(examples, load_records(run_dir))
@@ -240,6 +278,8 @@ async def run_online(
                 out.flush()
                 if on_record:
                     on_record(rec)
+                if spend_cap is not None and spend_cap.add(rec):
+                    abort.set()  # send nothing more; requests in flight still finish
 
         try:
             await asyncio.gather(*(one(ex) for ex in todo))

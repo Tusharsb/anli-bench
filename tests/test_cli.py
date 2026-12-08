@@ -117,3 +117,18 @@ def test_backends_command(capsys):
     assert cli.main(["backends"]) == 0
     out = capsys.readouterr().out
     assert "anthropic" in out and "openai" in out
+
+
+def test_entry_without_dev_is_valid_and_ranked(tmp_path, data_dir, fake_client, capsys):
+    results = tmp_path / "results"
+    entry = results / "claude-fable-5-2_effort-high"
+    run_dir = tmp_path / "runs" / "test"
+    args = ["run", "--data-dir", str(data_dir), "--split", "test", "--run-dir", str(run_dir)]
+    assert cli.main([*args, "--yes"]) == 0
+    meta = ["--name", "Claude Fable 5.2", "--provider", "Anthropic", "--submitted-by", "me"]
+    assert cli.main(["export", str(run_dir), str(entry), *meta]) == 0
+    assert cli.main(["validate", "--results", str(results), "--data-dir", str(data_dir)]) == 0
+    capsys.readouterr()
+    assert cli.main(["leaderboard", "--results", str(results), "--print"]) == 0
+    row = next(line for line in capsys.readouterr().out.splitlines() if "Claude Fable" in line)
+    assert "| **66.7** | – |" in row

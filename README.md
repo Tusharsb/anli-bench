@@ -68,19 +68,45 @@ ant auth login                # or: export ANTHROPIC_API_KEY=...
 # 1. Look at the exact request, without sending anything.
 anli-bench run --model claude-fable-5-2 --dry-run
 
-# 2. Pilot: 50 items per round of the dev split. The report projects the full-split cost.
-anli-bench run --model claude-fable-5-2 --limit 50
+# 2. Estimate the cost. Free: input tokens are counted, no model requests are sent.
+anli-bench estimate --model claude-fable-5-2
 
-# 3. Full runs. Batch mode costs half as much and usually finishes within an hour.
-anli-bench run --model claude-fable-5-2 --split dev  --mode batch
-anli-bench run --model claude-fable-5-2 --split test --mode batch
+# 3. Pilot: 20 items per round of dev. Measures output tokens, so estimates become real.
+anli-bench run --model claude-fable-5-2 --limit 20
+
+# 4. Choose settings on a dev sample. The 100-item sample contains the pilot's 20.
+anli-bench run --model claude-fable-5-2 --limit 100
+anli-bench run --model claude-fable-5-2 --limit 100 --effort medium
+anli-bench compare runs/claude-fable-5-2_dev_*effort-high* runs/claude-fable-5-2_dev_*effort-medium*
+
+# 5. Test once, with the chosen settings, under a spending limit.
+anli-bench run --model claude-fable-5-2 --split test --effort <chosen> --max-cost 150
 ```
+
+Runs of more than 300 requests go through the Message Batches API, at half price, unless
+`--mode online` is given; results usually arrive within an hour. Before a run starts, the
+tool prints its estimated cost, measured from earlier runs with the same settings.
+
+To keep costs down:
+
+- **Pilot before full runs.** `anli-bench estimate` shows what each step costs; after a
+  pilot it uses measured token counts instead of assumptions.
+- **Choose settings on a dev sample.** The full dev run is optional for the leaderboard; it
+  fills the Dev column and the ANLI authors ask for it, but it doubles the cost.
+- **Effort is the main lever.** Reasoning tokens, not input, dominate the bill. Compare
+  effort levels on the dev sample; a different effort level is a separate leaderboard entry.
+- **Cap the spend.** `--max-cost USD` refuses a run estimated above the limit, and an
+  online run stops sending once its spend reaches it. A batch cannot be stopped once
+  submitted, so it needs a pilot to be estimated first. For a hard limit, also set a spend
+  limit on the workspace in the Claude Console.
+- **Never pay twice.** Rerun the same command after an interruption: finished items are
+  skipped. A new `--run-dir` or a changed setting starts again from zero.
 
 ### Any OpenAI-compatible endpoint
 
 ```bash
 export OPENAI_API_KEY=...
-anli-bench run --model gpt-5 --effort medium --limit 50
+anli-bench run --model gpt-5 --effort medium --limit 20
 
 # A local model served by vLLM, Ollama, LM Studio, ...
 anli-bench run --model meta-llama/Llama-3.1-8B-Instruct \
@@ -114,6 +140,7 @@ Add a model to the leaderboard with a pull request that contains its predictions
 steps are in [CONTRIBUTING.md](CONTRIBUTING.md); in short:
 
 ```bash
+anli-bench estimate --model <model> ...              # what it will cost
 anli-bench run --model <model> --split dev  ...      # choose settings on dev
 anli-bench run --model <model> --split test ...      # same settings, test once
 
@@ -156,7 +183,8 @@ src/anli_bench/
   data.py          download, verify and load ANLI v1.0
   prompts.py       versioned prompts, few-shot selection, label parsing
   backends/        provider interface + anthropic and openai-compatible backends
-  runner.py        resumable online and batch runs
+  runner.py        resumable online and batch runs, spend cap
+  estimate.py      cost estimates from counted input and measured output tokens
   metrics.py       accuracy, Wilson intervals, per-class scores, McNemar, cost
   report.py        markdown reports and comparisons
   leaderboard.py   entry validation and the README table

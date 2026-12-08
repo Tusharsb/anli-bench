@@ -14,6 +14,14 @@ from . import __version__, runner
 from .backends import FatalBackendError, available_backends, get_backend_class
 from .config import DEFAULT_MODEL, RunConfig, parse_option
 from .data import ANLI_DIRNAME, ROUNDS, default_data_dir, download, load, subsample
+from .estimate import (
+    ASSUMED_OUTPUT_TOKENS,
+    PILOT_LIMIT,
+    find_pilot,
+    measure_input,
+    render_estimate,
+    run_cost,
+)
 from .leaderboard import (
     collect_entries,
     readme_in_sync,
@@ -22,13 +30,16 @@ from .leaderboard import (
     validate_entry,
 )
 from .metrics import summarize
+from .pricing import PRICES
 from .prompts import DEFAULT_PROMPT, PROMPTS, render_item
 from .report import render_comparison, render_summary
 from .runner import (
     PREDICTIONS_FILE,
     ConfigMismatchError,
     Progress,
+    SpendCap,
     build_system_prompts,
+    choose_mode,
     collect_batches,
     load_config,
     load_records,
@@ -89,12 +100,12 @@ def cmd_backends(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    cfg = resolve_config(
+def _config_from_args(args: argparse.Namespace, split: str, limit: int | None) -> RunConfig:
+    return resolve_config(
         RunConfig(
             model=args.model,
             backend=args.backend or "",
-            split=args.split,
+            split=split,
             rounds=tuple(args.rounds),
             prompt=args.prompt,
             effort=args.effort,
@@ -102,10 +113,26 @@ def cmd_run(args: argparse.Namespace) -> int:
             structured=not args.freeform,
             max_tokens=args.max_tokens,
             options=dict(parse_option(o) for o in args.opt),
-            limit=args.limit,
+            limit=limit,
             seed=args.seed,
         )
     )
+
+
+def _cost_note(cost: float | None, pilot) -> str:
+    if cost is None:
+        return (
+            f"estimated cost: unknown until a run with these settings exists "
+            f"(try a pilot: --limit {PILOT_LIMIT})"
+        )
+    return (
+        f"estimated cost: ${cost:,.2f} ({pilot.output_tokens:,.0f} output tokens per item, "
+        f"measured over {pilot.n:,} items in {pilot.source})"
+    )
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = _config_from_args(args, args.split, args.limit)
     backend = make_backend(cfg)
     if args.mode == "batch" and not backend.supports_batch:
         _eprint(f"error: backend {backend.name!r} has no batch mode; use --mode online")
@@ -127,11 +154,35 @@ def cmd_run(args: argparse.Namespace) -> int:
             "are chosen on dev, and test is used only to report numbers."
         )
 
+    todo = pending(examples, load_records(run_dir) if run_dir.exists() else {})
+    mode = choose_mode(args.mode, backend, len(todo), run_dir)
+    pilot = find_pilot(Path(args.runs_root), cfg, extra_dirs=[run_dir])
+    cost = run_cost(cfg, len(todo), mode == "batch", pilot)
+
+    if args.max_cost is not None and todo:
+        if cfg.model not in PRICES:
+            _eprint(f"error: no price is known for {cfg.model}, so --max-cost cannot apply")
+            return 2
+        if cost is not None and cost > args.max_cost:
+            _eprint(
+                f"error: this run is estimated at ${cost:,.2f}, above --max-cost "
+                f"${args.max_cost:,.2f}. {_cost_note(cost, pilot)}"
+            )
+            return 2
+        if cost is None and mode == "batch":
+            _eprint(
+                "error: --max-cost cannot stop a batch once it is submitted, and there is no "
+                f"run with these settings to estimate its cost from. Run a pilot first "
+                f"(--limit {PILOT_LIMIT}), or use --mode online."
+            )
+            return 2
+
     if args.dry_run:
-        todo = pending(examples, load_records(run_dir) if run_dir.exists() else {})
         print(f"run dir:   {run_dir}")
         print(f"backend:   {cfg.backend} ({cfg.model}, effort={cfg.effort or 'default'})")
-        print(f"examples:  {len(examples)} selected, {len(todo)} still to run")
+        print(f"examples:  {len(examples)} selected, {len(todo)} still to run ({mode})")
+        if todo:
+            print(_cost_note(cost, pilot))
         if examples:
             ex = examples[0]
             payload = backend.request_payload(
@@ -150,22 +201,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         _eprint(f"error: {e}")
         return 2
 
-    todo = pending(examples, load_records(run_dir))
     _eprint(
         f"{run_dir}: {len(todo)} of {len(examples)} items to run on {cfg.backend}/{cfg.model} "
-        f"(effort={cfg.effort or 'default'}, shots={cfg.shots}, mode={args.mode})"
+        f"(effort={cfg.effort or 'default'}, shots={cfg.shots}, mode={mode})"
     )
+    if todo:
+        _eprint(_cost_note(cost, pilot))
     if len(todo) > CONFIRM_ABOVE and not args.yes:
         if not sys.stdin.isatty():
             _eprint(f"error: {len(todo)} requests would be sent; pass --yes to confirm")
             return 2
-        if (
-            input(f"Send {len(todo)} requests? Run a pilot with --limit first. [y/N] ").lower()
-            != "y"
-        ):
+        if input(f"Send {len(todo)} requests ({mode})? [y/N] ").lower() != "y":
             return 1
 
-    if args.mode == "online":
+    cap = SpendCap(args.max_cost, cfg.model) if args.max_cost is not None else None
+    if mode == "online":
         if todo:
             asyncio.run(
                 run_online(
@@ -176,6 +226,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     backend,
                     concurrency=args.concurrency,
                     on_record=Progress(len(todo), cfg.model),
+                    spend_cap=cap,
                 )
             )
     else:
@@ -188,9 +239,43 @@ def cmd_run(args: argparse.Namespace) -> int:
         _collect(run_dir, cfg, backend, data_dir, wait=True, poll_s=args.poll)
 
     summary = _score(run_dir)
+    if cap is not None and cap.reached:
+        left = len(pending(examples, load_records(run_dir)))
+        _eprint(
+            f"stopped: estimated spend ${cap.spent:,.2f} reached --max-cost ${cap.limit:,.2f}; "
+            f"{left} items not sent. Rerun with a higher --max-cost to continue."
+        )
+        return 1
     errors = summary["overall"]["api_errors"]
     if errors:
         _eprint(f"{errors} items failed with API errors; rerun the same command to retry them.")
+    return 0
+
+
+def cmd_estimate(args: argparse.Namespace) -> int:
+    """Estimate what the pilot, dev and test runs cost. Sends no model requests."""
+    cfg = _config_from_args(args, "dev", None)
+    backend = make_backend(cfg)
+    data_dir = Path(args.data_dir)
+    _ensure_data(data_dir)
+    pilot = find_pilot(Path(args.runs_root), cfg)
+    if pilot is not None:
+        input_profile = pilot
+    else:
+        examples = load(cfg.rounds, "dev", data_dir) + load(cfg.rounds, "test", data_dir)
+        input_profile = measure_input(
+            backend,
+            build_system_prompts(cfg, data_dir),
+            examples,
+            cache_system=cfg.shots > 0,
+            sample=args.count_sample,
+            seed=cfg.seed,
+        )
+    assumed = args.output_tokens or ([] if pilot is not None else list(ASSUMED_OUTPUT_TOKENS))
+    md = render_estimate(cfg, input_profile, pilot, assumed, backend.supports_batch)
+    print(md)
+    if args.out:
+        Path(args.out).write_text(md)
     return 0
 
 
@@ -329,43 +414,86 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("backends", help="list model backends and their options")
     sp.set_defaults(func=cmd_backends)
 
+    def settings_args(sp: argparse.ArgumentParser) -> None:
+        data_arg(sp)
+        sp.add_argument("--model", default=DEFAULT_MODEL)
+        sp.add_argument(
+            "--backend",
+            help="model backend (see `anli-bench backends`); default: anthropic for claude-* "
+            "models, otherwise openai",
+        )
+        sp.add_argument(
+            "--opt",
+            action="append",
+            default=[],
+            metavar="KEY=VALUE",
+            help="backend option, repeatable (e.g. base_url=http://localhost:8000/v1)",
+        )
+        sp.add_argument("--rounds", nargs="+", choices=ROUNDS, default=list(ROUNDS))
+        sp.add_argument("--prompt", choices=sorted(PROMPTS), default=DEFAULT_PROMPT)
+        sp.add_argument("--effort", help="reasoning effort; values depend on the backend")
+        sp.add_argument(
+            "--shots", type=int, default=0, help="few-shot examples from the train split"
+        )
+        sp.add_argument(
+            "--freeform",
+            action="store_true",
+            help="do not request JSON output; parse the label from free text",
+        )
+        sp.add_argument("--max-tokens", type=int, default=16000, help="cap on reasoning + answer")
+        sp.add_argument("--seed", type=int, default=0)
+        sp.add_argument(
+            "--runs-root", default="runs", help="where runs live (pilots are found here)"
+        )
+
     sp = sub.add_parser("run", help="evaluate a model (resumable)")
-    data_arg(sp)
-    sp.add_argument("--model", default=DEFAULT_MODEL)
-    sp.add_argument(
-        "--backend",
-        help="model backend (see `anli-bench backends`); default: anthropic for claude-* "
-        "models, otherwise openai",
-    )
-    sp.add_argument(
-        "--opt",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help="backend option, repeatable (e.g. base_url=http://localhost:8000/v1)",
-    )
+    settings_args(sp)
     sp.add_argument("--split", choices=("dev", "test"), default="dev")
-    sp.add_argument("--rounds", nargs="+", choices=ROUNDS, default=list(ROUNDS))
-    sp.add_argument("--prompt", choices=sorted(PROMPTS), default=DEFAULT_PROMPT)
-    sp.add_argument("--effort", help="reasoning effort; values depend on the backend")
-    sp.add_argument("--shots", type=int, default=0, help="few-shot examples from the train split")
-    sp.add_argument(
-        "--freeform",
-        action="store_true",
-        help="do not request JSON output; parse the label from free text",
-    )
-    sp.add_argument("--max-tokens", type=int, default=16000, help="cap on reasoning + answer")
     sp.add_argument("--limit", type=int, help="items per round (seeded sample) for pilot runs")
-    sp.add_argument("--seed", type=int, default=0)
-    sp.add_argument("--mode", choices=("online", "batch"), default="online")
+    sp.add_argument(
+        "--mode",
+        choices=("auto", "online", "batch"),
+        default="auto",
+        help="auto (default): the batch API, at half price, for runs of more than 300 "
+        "requests when the backend has one; online otherwise",
+    )
     sp.add_argument("--concurrency", type=int, default=8, help="parallel requests (online mode)")
     sp.add_argument("--run-dir", help="default: runs/<model>_<split>_<settings>")
-    sp.add_argument("--runs-root", default="runs")
+    sp.add_argument(
+        "--max-cost",
+        type=float,
+        metavar="USD",
+        help="refuse a run estimated above this many dollars; online runs also stop sending "
+        "once their spend reaches it",
+    )
     sp.add_argument("--dry-run", action="store_true", help="show what would be sent, send nothing")
     sp.add_argument("-y", "--yes", action="store_true", help="do not ask before large runs")
     sp.add_argument("--no-wait", action="store_true", help="batch mode: submit and exit")
     sp.add_argument("--poll", type=float, default=30.0, help="batch polling interval (s)")
     sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser(
+        "estimate", help="estimate the cost of pilot, dev and test runs (sends no model requests)"
+    )
+    settings_args(sp)
+    sp.add_argument(
+        "--output-tokens",
+        type=int,
+        action="append",
+        metavar="N",
+        help="assumed output tokens per item, repeatable (default: 500 1000 2000 4000, or "
+        "the value measured by a pilot)",
+    )
+    sp.add_argument(
+        "--count-sample",
+        type=int,
+        default=30,
+        metavar="N",
+        help="items whose input tokens are counted with the provider's free counting "
+        "endpoint, when it has one (0: approximate from characters, no network)",
+    )
+    sp.add_argument("--out", help="also write the estimate to this file")
+    sp.set_defaults(func=cmd_estimate)
 
     sp = sub.add_parser("collect", help="fetch results of submitted batches")
     data_arg(sp)

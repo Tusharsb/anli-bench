@@ -19,32 +19,40 @@ official labels.
    anli-bench download
    ```
 
-2. **Pilot on dev.** Check that answers parse and see what a full run will cost:
+2. **Estimate, then pilot on dev.** See what each step costs, check that answers parse,
+   and measure output tokens:
 
    ```bash
-   anli-bench run --model <model> [--backend ...] [--effort ...] --limit 50
+   anli-bench estimate --model <model> [--backend ...] [--effort ...]
+   anli-bench run --model <model> [--backend ...] [--effort ...] --limit 20
+   anli-bench estimate --model <model> [--backend ...] [--effort ...]   # now measured
    ```
 
    Look at `Unparsed`, `Truncated` and `Refusals` in the report. If many answers do not
    parse, try `--freeform` or raise `--max-tokens`; do not change the prompt (see below).
+   Settings sweeps (effort, shots) belong on a dev sample such as `--limit 100`, compared
+   with `anli-bench compare`.
 
-3. **Full dev run, then full test run, with the same settings.**
+3. **Full test run, and a full dev run if you can, with the same settings.**
 
    ```bash
-   anli-bench run --model <model> ... --split dev  --yes
-   anli-bench run --model <model> ... --split test --yes
+   anli-bench run --model <model> ... --split test --max-cost <USD> --yes
+   anli-bench run --model <model> ... --split dev  --max-cost <USD> --yes   # recommended
    ```
 
-   If a run ends with API errors, run the same command again until none are left.
+   Runs of more than 300 requests use the provider's batch API when the backend has one
+   (half price for Claude). The full dev run fills the leaderboard's Dev column and is
+   what the ANLI authors ask for, but it is optional. If a run ends with API errors, run
+   the same command again until none are left.
 
-4. **Export both runs into one entry.** Use a descriptive, lowercase entry name such as
+4. **Export the runs into one entry.** Use a descriptive, lowercase entry name such as
    `claude-fable-5-2_effort-high_zero-shot` or `llama-3.1-70b-instruct_zero-shot`.
 
    ```bash
-   anli-bench export runs/<dev-run> results/<entry> \
+   anli-bench export runs/<test-run> results/<entry> \
        --name "Claude Fable 5.2" --provider "Anthropic" --submitted-by <github-handle> \
        --parameters undisclosed --notes "Anthropic API, Message Batches"
-   anli-bench export runs/<test-run> results/<entry>
+   anli-bench export runs/<dev-run> results/<entry>    # if you ran full dev
    ```
 
    This writes `results/<entry>/meta.json`. Edit it if needed; the required fields are
