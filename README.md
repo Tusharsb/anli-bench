@@ -134,6 +134,24 @@ changed setting needs a new directory (this happens automatically with the defau
 `anli-bench compare runs/A runs/B ...` puts runs side by side, with a paired McNemar test
 against the first run. Use it for effort or prompt sweeps on **dev**.
 
+## Human baseline
+
+`anli-bench human` shows items one at a time and times you. It measures reading (until you
+press Enter) and reasoning (from Enter to your label) separately, then scores you like a
+model:
+
+```bash
+anli-bench human --name ana --limit 5      # 15 dev items, 5 per round; q stops, rerun resumes
+anli-bench compare runs/human-ana_dev_seed-0 runs/claude-fable-5-2_dev_*effort-high* \
+    --think-budget 10
+```
+
+With the same `--limit` and `--seed` as a model pilot, the items are the same (samples are
+nested), so the comparison is paired. The comparison shows each run's thinking time:
+measured for people, and estimated for models from output tokens and the generation speed
+fitted over an online run. `--think-budget` adds the share of items decided within that
+many seconds.
+
 ## Contributing results
 
 Add a model to the leaderboard with a pull request that contains its predictions. The full
@@ -185,6 +203,7 @@ src/anli_bench/
   backends/        provider interface + anthropic and openai-compatible backends
   runner.py        resumable online and batch runs, spend cap
   estimate.py      cost estimates from counted input and measured output tokens
+  human.py         timed human labelling sessions (human baseline)
   metrics.py       accuracy, Wilson intervals, per-class scores, McNemar, cost
   report.py        markdown reports and comparisons
   leaderboard.py   entry validation and the README table
