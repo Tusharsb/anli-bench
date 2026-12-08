@@ -14,6 +14,7 @@ Credentials are resolved by the SDK: ``ant auth login`` or ``ANTHROPIC_API_KEY``
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import anthropic
@@ -39,6 +40,24 @@ _FATAL = (
     anthropic.NotFoundError,
     anthropic.BadRequestError,
 )
+
+
+@contextmanager
+def _mapped_errors() -> Iterator[None]:
+    """Turn SDK exceptions into FatalBackendError (stop the run) or TransientBackendError."""
+    try:
+        yield
+    except _FATAL as e:
+        hint = f" {AUTH_HINT}" if isinstance(e, anthropic.AuthenticationError) else ""
+        raise FatalBackendError(f"{type(e).__name__}: {e.message}{hint}") from e
+    except anthropic.APIStatusError as e:
+        raise TransientBackendError(f"{type(e).__name__}: {e.message}", e.status_code) from e
+    except anthropic.APIConnectionError as e:
+        raise TransientBackendError(f"{type(e).__name__}: {e}") from e
+    except TypeError as e:  # raised by the SDK when no credentials can be resolved
+        if "resolve authentication" not in str(e):
+            raise
+        raise FatalBackendError(f"no Anthropic credentials found. {AUTH_HINT}") from e
 
 
 def _usage(usage: Any) -> dict[str, int]:
@@ -134,25 +153,22 @@ class AnthropicBackend(Backend):
     async def generate(self, system: str, user: str, *, cache_system: bool) -> Completion:
         params = self.request_payload(system, user, cache_system=cache_system)
         client = self._async_client()
-        try:
+        with _mapped_errors():
             if self.options["fallback"]:
                 msg = await client.beta.messages.create(
                     betas=[FALLBACK_BETA], fallbacks=self.options["fallback"], **params
                 )
             else:
                 msg = await client.messages.create(**params)
-        except _FATAL as e:
-            hint = f" {AUTH_HINT}" if isinstance(e, anthropic.AuthenticationError) else ""
-            raise FatalBackendError(f"{type(e).__name__}: {e.message}{hint}") from e
-        except anthropic.APIStatusError as e:
-            raise TransientBackendError(f"{type(e).__name__}: {e.message}", e.status_code) from e
-        except anthropic.APIConnectionError as e:
-            raise TransientBackendError(f"{type(e).__name__}: {e}") from e
-        except TypeError as e:  # raised by the SDK when no credentials can be resolved
-            if "resolve authentication" not in str(e):
-                raise
-            raise FatalBackendError(f"no Anthropic credentials found. {AUTH_HINT}") from e
         return self.to_completion(msg)
+
+    def count_tokens(self, system: str, user: str, *, cache_system: bool) -> int:
+        """Input tokens via the free ``messages.count_tokens`` endpoint (no inference)."""
+        params = self.request_payload(system, user, cache_system=cache_system)
+        params = {k: v for k, v in params.items() if k != "max_tokens"}
+        with _mapped_errors():
+            counted = self._sync_client().messages.count_tokens(**params)
+        return int(counted.input_tokens)
 
     async def aclose(self) -> None:
         close = getattr(self._client, "close", None)

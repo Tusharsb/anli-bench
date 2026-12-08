@@ -78,6 +78,9 @@ Rules that keep results comparable:
 - **Report usage** with the keys `input_tokens`, `output_tokens` and, where available,
   `cache_read_input_tokens` and `cache_creation_input_tokens`. To get cost estimates, add
   the model's prices to `src/anli_bench/pricing.py`.
+- **Token counting is optional.** If the provider counts input tokens for free, implement
+  `count_tokens(system, user, *, cache_system)` so `anli-bench estimate` can use exact
+  input counts; otherwise it approximates from characters.
 - **Batch APIs are optional.** Set `supports_batch = True` and implement `submit_batch`,
   `batch_status` and `batch_results`; see `backends/anthropic_backend.py`.
 - `aclose()` is called once at the end of an online run; close clients there.

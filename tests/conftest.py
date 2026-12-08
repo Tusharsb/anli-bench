@@ -111,6 +111,7 @@ class FakeMessages:
     def __init__(self, responder):
         self.responder = responder
         self.calls: list[dict] = []
+        self.counted: list[dict] = []
         self.batches = FakeBatches(responder)
 
     async def create(self, **params):
@@ -119,6 +120,13 @@ class FakeMessages:
         if isinstance(result, BaseException):
             raise result
         return result
+
+    def count_tokens(self, **params):
+        """Free token counting: one token per 4 characters of system prompt and user turn."""
+        assert "max_tokens" not in params
+        self.counted.append(params)
+        text = params["system"][0]["text"] + params["messages"][0]["content"]
+        return SimpleNamespace(input_tokens=len(text) // 4)
 
 
 class FakeAnthropicClient:

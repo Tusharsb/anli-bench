@@ -104,6 +104,16 @@ class Backend(ABC):
     async def aclose(self) -> None:  # noqa: B027 - optional hook
         """Release clients. Called once at the end of an online run."""
 
+    # ---- cost estimates (optional) ------------------------------------------------------
+
+    def count_tokens(self, system: str, user: str, *, cache_system: bool) -> int:
+        """Input tokens of one request, counted by the provider without running the model.
+
+        Used by ``anli-bench estimate``. Backends without a free counting endpoint leave
+        this unimplemented, and the estimate falls back to a character-based approximation.
+        """
+        raise NotImplementedError
+
     # ---- batch (optional) ---------------------------------------------------------------
 
     def submit_batch(self, requests: list[tuple[str, dict[str, Any]]]) -> str:
