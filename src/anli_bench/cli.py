@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from . import __version__, runner
+from . import __version__, human, runner
 from .backends import FatalBackendError, available_backends, get_backend_class
 from .config import DEFAULT_MODEL, RunConfig, parse_option
 from .data import ANLI_DIRNAME, ROUNDS, default_data_dir, download, load, subsample
@@ -324,6 +324,33 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_human(args: argparse.Namespace) -> int:
+    """Label items yourself, timed: a human baseline to compare models with."""
+    if not human.require_terminal():
+        _eprint("error: anli-bench human is interactive; run it in a terminal")
+        return 2
+    data_dir = Path(args.data_dir)
+    _ensure_data(data_dir)
+    cfg = human.human_config(args.name, args.split, args.rounds, args.limit, args.seed)
+    examples = subsample(load(cfg.rounds, cfg.split, data_dir), cfg.limit, cfg.seed)
+    run_dir = (
+        Path(args.run_dir) if args.run_dir else Path(args.runs_root) / human.default_run_name(cfg)
+    )
+    try:
+        human.prepare_human_dir(run_dir, cfg)
+    except human.HumanRunMismatchError as e:
+        _eprint(f"error: {e}")
+        return 2
+    human.run_session(examples, run_dir, name=args.name)
+    if load_records(run_dir):
+        _score(run_dir)
+        _eprint(
+            f"saved in {run_dir}. Compare with a model run on the same items:\n"
+            f"  anli-bench compare {run_dir} runs/<model-run> --think-budget 10"
+        )
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """Copy a run into a leaderboard entry: results/<entry>/<split>/ plus meta.json."""
     src, entry = Path(args.run_dir), Path(args.entry_dir)
@@ -516,6 +543,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="add a column: share of items whose thinking time is within this many seconds",
     )
     sp.set_defaults(func=cmd_compare)
+
+    sp = sub.add_parser(
+        "human", help="label items yourself, timed, for a human baseline (interactive)"
+    )
+    data_arg(sp)
+    sp.add_argument("--name", default="me", help="label for your results (default: me)")
+    sp.add_argument("--split", choices=("dev", "test"), default="dev")
+    sp.add_argument("--rounds", nargs="+", choices=ROUNDS, default=list(ROUNDS))
+    sp.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="items per round (default 5). With the same --limit and --seed as a model "
+        "pilot, the items are the same, so the comparison is paired",
+    )
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--run-dir", help="default: runs/human-<name>_<split>_seed-<seed>")
+    sp.add_argument("--runs-root", default="runs")
+    sp.set_defaults(func=cmd_human)
 
     sp = sub.add_parser("export", help="copy a run into a leaderboard entry under results/")
     sp.add_argument("run_dir")
